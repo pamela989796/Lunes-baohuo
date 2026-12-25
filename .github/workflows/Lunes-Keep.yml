@@ -4,13 +4,17 @@ on:
   schedule:
     # 每10天运行：1号、11号、21号 中午12:12 (北京时间)
     # UTC 时间 = 北京时间 - 8小时 = 04:12
-    - cron: '18 4 1,11,21 * *'
+    - cron: '12 4 1,11,21 * *'
   workflow_dispatch:
 
 jobs:
   keepalive:
     name: 执行保活
-    runs-on: ubuntu-latest
+    # 关键修复：Turnstile 需要交互式桌面。
+    # Linux/Xvfb runner（以及青龙、NAS Docker）即使做完整指纹伪装也会被判 Verification failed；
+    # GitHub 的 windows-latest runner 有真实桌面，PyAutoGUI 系统级鼠标点击才可用。
+    runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write
@@ -28,11 +32,13 @@ jobs:
           python-version: '3.11'
 
       - name: 安装依赖
+        shell: bash
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb
-          pip install seleniumbase>=4.25.0 pyvirtualdisplay>=3.0 requests>=2.31.0
+          python -m pip install --upgrade pip
+          pip install "seleniumbase>=4.25.0" "requests>=2.31.0" pyautogui pillow pygetwindow
 
       - name: 设置代理
+        shell: bash
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -42,27 +48,30 @@ jobs:
           if ! bash scripts/setup_proxy.sh; then
             echo "❌ 代理设置失败，发送通知..."
             curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
-              -d chat_id="${TG_CHAT_ID}" \
-              -d text="❌ Lunes Host 自动保活失败：代理不可用" \
+              --data-urlencode "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=Lunes Host keepalive failed: proxy unavailable (setup_proxy.sh error)" \
               --max-time 10 || true
             exit 1
           fi
 
       - name: 执行保活
+        shell: bash
         env:
           LUNES: ${{ secrets.LUNES }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          PROXY_SERVER: ${{ env.PROXY_SERVER }}    # 由 setup_proxy.sh 写入格式:socks5://127.0.0.1:1080
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
         run: python scripts/Lunes-Keep.py
 
-#      - name: 上传截图
-#        uses: actions/upload-artifact@v4
-#        if: always()
-#        with:
-#          name: screenshots-${{ github.run_number }}
-#          path: output/screenshots/
-#          retention-days: 3
+      - name: 上传截图
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-${{ github.run_number }}
+          path: output/screenshots/
+          retention-days: 3
+          if-no-files-found: ignore
 
       - name: 清理旧运行
         uses: Mattraks/delete-workflow-runs@v2
