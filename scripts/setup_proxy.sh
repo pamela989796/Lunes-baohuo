@@ -6,15 +6,68 @@ set -e
 # 默认测试节点（可通过环境变量覆盖）
 export NODE_LINK=${NODE_LINK:-''}
 
+# ---- 运行平台检测（支持 Linux runner 与 Windows runner 的 Git Bash）----
+OS_KIND="linux"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) OS_KIND="windows" ;;
+  Darwin*)              OS_KIND="darwin" ;;
+esac
+echo "[INFO] 运行平台: $OS_KIND"
+
+# 把 KEY=VALUE 写入 GITHUB_ENV（Git Bash 下 Windows 路径需转成 POSIX 路径）
+set_env() {
+  local line="$1"
+  if [ -n "$GITHUB_ENV" ]; then
+    local target="$GITHUB_ENV"
+    if command -v cygpath >/dev/null 2>&1; then
+      target="$(cygpath -u "$GITHUB_ENV")"
+    fi
+    echo "$line" >> "$target"
+  fi
+}
+
 if [ -z "$NODE_LINK" ]; then
   echo "[INFO] 未配置代理，直连模式"
-  echo "IS_PROXY=false" >> $GITHUB_ENV
+  set_env "IS_PROXY=false"
   exit 0
+fi
+
+# Windows runner 的 Git Bash 里 curl 是 curl.exe，command -v curl 可能识别不到；
+# 脚本里的 $COMMAND 还会因运算符优先级最终落到 `wget -qO`（而 Windows 没有 wget）。
+# 这里统一造 .bin/curl 与 .bin/wget 包装，保证两条路径都能用。
+if [ "$OS_KIND" = "windows" ]; then
+  mkdir -p .bin
+  cat > .bin/curl <<'EOF'
+#!/usr/bin/env bash
+# -L 必须加：GitHub Releases 的下载地址会 302 跳到 objects.githubusercontent.com，
+# 不加 -L 只会拿到空的重定向响应体，解压时报 BadZipFile。
+exec curl.exe -L "$@"
+EOF
+  cat > .bin/wget <<'EOF'
+#!/usr/bin/env bash
+# 只实现脚本用到的 `wget -qO <file> <url>` 形式
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -qO) out="$2"; shift 2 ;;
+    -O)  out="$2"; shift 2 ;;
+    -q)  shift ;;
+    *)   url="$1"; shift ;;
+  esac
+done
+exec curl.exe -sL -o "$out" "$url"
+EOF
+  chmod +x .bin/curl .bin/wget
+  export PATH="$PWD/.bin:$PATH"
 fi
 
 if ! command -v jq &> /dev/null; then
   echo "[ERROR] jq 未安装，正在安装..."
-  sudo apt-get update && sudo apt-get install -y jq
+  if [ "$OS_KIND" = "windows" ]; then
+    choco install jq -y --no-progress || true
+  else
+    sudo apt-get update && sudo apt-get install -y jq
+  fi
 fi
 
 command -v curl &>/dev/null && COMMAND="curl -so" || command -v wget &>/dev/null && COMMAND="wget -qO" || { red "Error: neither curl nor wget found, please install one of them." >&2; exit 1; }
@@ -37,12 +90,46 @@ case "${ARCH_RAW}" in
     *) echo "不支持的架构: ${ARCH_RAW}"; exit 1 ;;
 esac
 
-$COMMAND sing-box-${latest_version}-linux-${ARCH}.tar.gz "https://github.com/SagerNet/sing-box/releases/download/v${latest_version}/sing-box-${latest_version}-linux-${ARCH}.tar.gz"
-tar -xzf "sing-box-${latest_version}-linux-${ARCH}.tar.gz"
-mv "sing-box-${latest_version}-linux-${ARCH}/sing-box" ./
-rm -f "sing-box-${latest_version}-linux-${ARCH}.tar.gz"
-rm -rf "sing-box-${latest_version}-linux-${ARCH}"
-chmod +x sing-box
+if [ "$OS_KIND" = "windows" ]; then
+  SINGBOX_BIN="./sing-box.exe"
+  $COMMAND "sing-box-${latest_version}-windows-${ARCH}.zip" \
+    "https://github.com/SagerNet/sing-box/releases/download/v${latest_version}/sing-box-${latest_version}-windows-${ARCH}.zip"
+  # Windows 的 Git Bash 通常没有 unzip，依次回退到 python zipfile / PowerShell
+  ZIPFILE="sing-box-${latest_version}-windows-${ARCH}.zip"
+  if [ ! -s "$ZIPFILE" ]; then
+    echo "[ERROR] sing-box 下载失败（文件为空或不存在）: $ZIPFILE"
+    exit 1
+  fi
+  if command -v python >/dev/null 2>&1 && ! python -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile(r'$ZIPFILE') else 1)" 2>/dev/null; then
+    echo "[ERROR] 下载的文件不是有效 zip，前 200 字节:"
+    head -c 200 "$ZIPFILE" || true
+    echo
+    exit 1
+  fi
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -o "$ZIPFILE" > /dev/null
+  elif command -v python >/dev/null 2>&1; then
+    python -m zipfile -e "$ZIPFILE" . > /dev/null
+  elif command -v powershell >/dev/null 2>&1; then
+    powershell -NoProfile -Command "Expand-Archive -Path '$ZIPFILE' -DestinationPath '.' -Force"
+  else
+    echo "[ERROR] 没有可用的解压工具（unzip / python / powershell 均不可用）"
+    exit 1
+  fi
+  mv "sing-box-${latest_version}-windows-${ARCH}/sing-box.exe" ./
+  rm -f "sing-box-${latest_version}-windows-${ARCH}.zip"
+  rm -rf "sing-box-${latest_version}-windows-${ARCH}"
+  chmod +x sing-box.exe 2>/dev/null || true
+else
+  SINGBOX_BIN="./sing-box"
+  $COMMAND "sing-box-${latest_version}-linux-${ARCH}.tar.gz" \
+    "https://github.com/SagerNet/sing-box/releases/download/v${latest_version}/sing-box-${latest_version}-linux-${ARCH}.tar.gz"
+  tar -xzf "sing-box-${latest_version}-linux-${ARCH}.tar.gz"
+  mv "sing-box-${latest_version}-linux-${ARCH}/sing-box" ./
+  rm -f "sing-box-${latest_version}-linux-${ARCH}.tar.gz"
+  rm -rf "sing-box-${latest_version}-linux-${ARCH}"
+  chmod +x sing-box
+fi
 
 proto=$(echo "$NODE_LINK" | cut -d':' -f1)
 content="${NODE_LINK#*://}"
@@ -429,14 +516,24 @@ echo "[INFO] ✅ sing-box 配置已生成"
 
 # 清理旧进程
 echo "[INFO] 清理旧进程..."
-pkill -f sing-box 2>/dev/null || true
-fuser -k 1080/tcp 2>/dev/null || true
+if [ "$OS_KIND" = "windows" ]; then
+  taskkill //F //IM sing-box.exe >/dev/null 2>&1 || true
+else
+  pkill -f sing-box 2>/dev/null || true
+  fuser -k 1080/tcp 2>/dev/null || true
+fi
 sleep 2
 
-./sing-box run -c sing-box-config.json > sing-box.log 2>&1 &
+$SINGBOX_BIN run -c sing-box-config.json > sing-box.log 2>&1 &
 sleep 5
 
-if ! pgrep -f sing-box > /dev/null; then
+if [ "$OS_KIND" = "windows" ]; then
+  if ! tasklist 2>/dev/null | grep -qi "sing-box"; then
+    echo "[ERROR] sing-box 进程启动失败，查看日志:"
+    cat sing-box.log
+    exit 1
+  fi
+elif ! pgrep -f sing-box > /dev/null; then
   echo "[ERROR] sing-box 进程启动失败，查看日志:"
   cat sing-box.log
   exit 1
@@ -446,8 +543,8 @@ echo "[INFO] 测试代理连接..."
 for i in {1..3}; do
   if curl -x socks5://127.0.0.1:1080 -s --max-time 15 https://api.ipify.org > /dev/null 2>&1; then
     echo "[INFO] ✅ 代理连接成功"
-    echo "IS_PROXY=true" >> $GITHUB_ENV
-    echo "PROXY_SERVER=socks5://127.0.0.1:1080" >> $GITHUB_ENV
+    set_env "IS_PROXY=true"
+    set_env "PROXY_SERVER=socks5://127.0.0.1:1080"
     exit 0
   fi
   echo "[WARN] 尝试 $i/3..."
